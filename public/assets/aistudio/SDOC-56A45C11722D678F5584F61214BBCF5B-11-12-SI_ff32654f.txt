@@ -1,0 +1,207 @@
+# ChiRound v2: Build Blueprint
+
+**Tagline:** Smart Savings. Simple Trust.
+**Brand:** Navy Blue, Gold, White. Fonts: Playfair Display (headings), DM Sans (body), DM Mono (numbers).
+**What it is:** An installable, mobile-first, offline-capable PWA for managing rotating savings clubs (ROSCAs / chamas / susus). ChiRound tracks and runs approvals. It NEVER holds money.
+
+## 1. Stack
+- Frontend: PWA (HTML/CSS/JS or React), service worker for offline, web manifest for install
+- Backend: Supabase (Postgres, Auth, Row Level Security, Realtime)
+- Distribution: host over HTTPS, then package with PWABuilder as an Android bundle (Trusted Web Activity) for Google Play ($25 one-time developer account, verified domain link)
+- Languages: English, Shona, Ndebele (per-member language setting; all UI, reminders and WhatsApp messages translated)
+- Currency: chosen per club (USD, ZWG, or other)
+
+## 2. Roles
+| Role | Can do |
+|---|---|
+| Member | Record "I paid", view own balance, view club reports, vote |
+| Treasurer | Confirm or reject payments |
+| Officer (incl. treasurer, chair) | Approve payouts and rule changes |
+| Organizer | Create club, set constitution, invite members |
+
+## 3. Two club modes
+
+### Mode A: Rotating payout (classic ROSCA)
+- Fixed contribution amount and frequency
+- Payout schedule: one member receives the pot per cycle
+- Payout needs approval from **two officers**
+
+### Mode B: Partner-held savings
+- Money sits in a group account (POSB / EcoCash / bank) that needs others' consent to withdraw
+- ChiRound only records contributions and runs approvals
+- A **share-out date** is set. On that date the pot is divided among members **in proportion to each member's confirmed contributions**
+- Share = (member's confirmed total / sum of all confirmed totals) x pot
+- **Early exit:** member gets back only their own confirmed contributions, paid on the share-out date, minus an optional penalty (club-set %, default 0%)
+- **Defaulting member:** treated the same, gets back only what they actually paid in
+- **Changing the share-out date:** needs a member majority AND two officers; max one change per cycle; not allowed within 7 days of the date; every change is logged with who approved and when
+
+## 4. Core features (v2)
+1. Accounts and club invites (link or code)
+2. "I paid": member records payment (amount, method, reference, date); treasurer confirms or rejects
+3. Member balance tracking and transparency report (everyone sees the same totals)
+4. Reminders via WhatsApp click-to-chat links (prefilled message in member's language)
+5. Payout schedule with two-officer approval (Mode A)
+6. Share-out calculator and date rules (Mode B)
+7. Constitution-based rule settings per club (contribution, penalty %, approval thresholds)
+8. Tamper-evident history log (hash-chained)
+9. Offline mode: queue actions, sync when online
+
+**Not in v2:** emergency withdrawals (later version; planned rules: 70% cap, monthly limit).
+
+## 5. Supabase schema (SQL)
+```sql
+create extension if not exists pgcrypto;
+
+create table profiles (
+  id uuid primary key references auth.users on delete cascade,
+  full_name text not null,
+  phone text,
+  language text not null default 'en' check (language in ('en','sn','nd'))
+);
+
+create table clubs (
+  id uuid primary key default gen_random_uuid(),
+  name text not null,
+  mode text not null check (mode in ('rotating','partner_held')),
+  currency text not null default 'USD',
+  contribution_amount numeric(12,2),
+  frequency text check (frequency in ('weekly','fortnightly','monthly')),
+  early_exit_penalty_pct numeric(5,2) not null default 0,
+  share_out_date date,               -- Mode B
+  date_changes_used int not null default 0,
+  created_by uuid references profiles(id),
+  created_at timestamptz default now()
+);
+
+create table members (
+  club_id uuid references clubs(id) on delete cascade,
+  user_id uuid references profiles(id) on delete cascade,
+  role text not null default 'member' check (role in ('member','treasurer','officer','organizer')),
+  status text not null default 'active' check (status in ('active','exited','defaulted')),
+  joined_at timestamptz default now(),
+  primary key (club_id, user_id)
+);
+
+create table payments (
+  id uuid primary key default gen_random_uuid(),
+  club_id uuid references clubs(id) on delete cascade,
+  member_id uuid references profiles(id),
+  amount numeric(12,2) not null check (amount > 0),
+  method text, reference text,
+  paid_on date not null default current_date,
+  status text not null default 'pending' check (status in ('pending','confirmed','rejected')),
+  confirmed_by uuid references profiles(id),
+  confirmed_at timestamptz
+);
+
+create table payouts (            -- Mode A
+  id uuid primary key default gen_random_uuid(),
+  club_id uuid references clubs(id) on delete cascade,
+  recipient_id uuid references profiles(id),
+  cycle_no int not null,
+  amount numeric(12,2) not null,
+  scheduled_for date not null,
+  status text not null default 'pending' check (status in ('pending','approved','paid'))
+);
+
+create table approvals (          -- generic approvals (payouts, date changes)
+  id uuid primary key default gen_random_uuid(),
+  club_id uuid references clubs(id) on delete cascade,
+  kind text not null check (kind in ('payout','date_change','rule_change')),
+  target_id uuid,
+  proposed_value jsonb,
+  proposed_by uuid references profiles(id),
+  status text not null default 'open' check (status in ('open','passed','rejected')),
+  created_at timestamptz default now()
+);
+create table approval_votes (
+  approval_id uuid references approvals(id) on delete cascade,
+  voter_id uuid references profiles(id),
+  vote text not null check (vote in ('yes','no')),
+  voted_at timestamptz default now(),
+  primary key (approval_id, voter_id)
+);
+
+create table history_log (         -- tamper-evident, append-only
+  id bigserial primary key,
+  club_id uuid references clubs(id) on delete cascade,
+  actor_id uuid references profiles(id),
+  action text not null,
+  details jsonb,
+  prev_hash text,
+  hash text,
+  created_at timestamptz default now()
+);
+
+create or replace function log_hash() returns trigger as $$
+declare last_hash text;
+begin
+  select hash into last_hash from history_log
+    where club_id = new.club_id order by id desc limit 1;
+  new.prev_hash := coalesce(last_hash, 'GENESIS');
+  new.hash := encode(digest(
+    new.prev_hash || new.club_id::text || coalesce(new.actor_id::text,'') ||
+    new.action || coalesce(new.details::text,'') || new.created_at::text,
+    'sha256'), 'hex');
+  return new;
+end; $$ language plpgsql;
+
+create trigger history_hash before insert on history_log
+for each row execute function log_hash();
+
+-- Block edits and deletes on the log
+create or replace function log_immutable() returns trigger as $$
+begin raise exception 'history_log is append-only'; end; $$ language plpgsql;
+create trigger no_update before update or delete on history_log
+for each row execute function log_immutable();
+
+-- Mode B share-out view
+create view share_out as
+select p.club_id, p.member_id,
+       sum(p.amount) as contributed,
+       round(sum(p.amount) / sum(sum(p.amount)) over (partition by p.club_id)
+             * (select sum(amount) from payments where club_id = p.club_id and status='confirmed'), 2) as share
+from payments p
+where p.status = 'confirmed'
+group by p.club_id, p.member_id;
+
+-- Row Level Security: members see only their clubs
+alter table clubs enable row level security;
+alter table members enable row level security;
+alter table payments enable row level security;
+alter table payouts enable row level security;
+alter table approvals enable row level security;
+alter table approval_votes enable row level security;
+alter table history_log enable row level security;
+
+create policy "club members read" on payments for select using (
+  exists (select 1 from members m where m.club_id = payments.club_id and m.user_id = auth.uid()));
+-- Repeat similar select policies for clubs, members, payouts, approvals, history_log.
+-- Write policies: members insert own payments; treasurer updates status; officers vote on approvals.
+```
+
+## 6. Rules to enforce (server-side, not just UI)
+- Payout approved only when 2 distinct officers vote yes
+- Date change passes only when: member majority yes AND 2 officers yes AND `date_changes_used < 1` AND today is more than 7 days before `share_out_date`
+- Every confirm, reject, approval and date change writes to `history_log`
+- Early-exit payout = own confirmed total x (1 - penalty %), released on the share-out date
+
+## 7. Build order
+1. Auth, clubs, invites, members, roles
+2. Payments ("I paid" + treasurer confirm) and balances
+3. History log and transparency report
+4. Approvals engine (payouts, date changes)
+5. Mode A schedule, then Mode B share-out and early-exit logic
+6. WhatsApp reminder links and 3-language translations
+7. PWA install and offline queue
+8. PWABuilder packaging and Google Play submission
+
+## 8. Open items for later
+- Emergency withdrawals (70% cap, monthly limit)
+- Native-style push notifications
+embers insert own payments; treasurer updates status; officers vote on approvals.
+```
+
+## 6. Rules to enforce (server-side, not just UI)
+- Payout approved only when 2 distinct officers vote yes
+- Date 

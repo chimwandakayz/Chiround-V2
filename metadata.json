@@ -1,0 +1,6 @@
+{
+  "name": "ChiRound - Zimbabwean Savings Group Platform",
+  "description": "Smart Savings. Simple Trust. Mobile-first PWA for Zimbabwean rotating and partner-held savings clubs (Mukando/Maround) with strict multi-role governance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
